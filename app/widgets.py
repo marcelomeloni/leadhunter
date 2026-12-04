@@ -428,6 +428,65 @@ class TypeSelector(ctk.CTkFrame):
         self._notify()
 
 
+class ExplainedSelector(ctk.CTkFrame):
+    """Seletor segmentado com explicação contextual e atalho para o guia."""
+
+    def __init__(
+        self,
+        parent,
+        label: str,
+        values: list[str],
+        descriptions: dict[str, str],
+        default: str | None = None,
+        command=None,
+        on_guide=None,
+        guide_label: str = "Como funciona?",
+    ):
+        super().__init__(parent, fg_color=t.SURFACE_ALT, corner_radius=12,
+                         border_width=1, border_color=t.BORDER)
+        self._descriptions = descriptions
+        self._command = command
+        self._values = list(values)
+
+        header = ctk.CTkFrame(self, fg_color="transparent")
+        header.pack(fill="x", padx=14, pady=(12, 0))
+        ctk.CTkLabel(header, text=label, font=t.font(12, "bold"),
+                     text_color=t.TEXT, anchor="w").pack(side="left")
+        if on_guide:
+            ctk.CTkButton(
+                header, text="ⓘ  " + guide_label, command=on_guide, height=24,
+                corner_radius=8, fg_color=t.PRIMARY_LIGHT, hover_color=t.BORDER,
+                text_color=t.PRIMARY, font=t.font(11, "bold"), cursor="hand2",
+            ).pack(side="right")
+
+        self.segmented = ctk.CTkSegmentedButton(self, values=values,
+                                                command=self._on_change)
+        self.segmented.pack(fill="x", padx=14, pady=(8, 0))
+        if default in values:
+            self.segmented.set(default)
+
+        self.hint = ctk.CTkLabel(self, text="", font=t.font(11), text_color=t.MUTED,
+                                 anchor="w", justify="left", wraplength=700)
+        self.hint.pack(fill="x", padx=14, pady=(8, 12))
+        self._refresh_hint()
+
+    def _refresh_hint(self) -> None:
+        self.hint.configure(text=self._descriptions.get(self.segmented.get(), ""))
+
+    def _on_change(self, value: str) -> None:
+        self._refresh_hint()
+        if self._command:
+            self._command(value)
+
+    def get(self) -> str:
+        return self.segmented.get()
+
+    def set(self, value: str) -> None:
+        if value in self._values:
+            self.segmented.set(value)
+            self._refresh_hint()
+
+
 class StatCard(Card):
     def __init__(
         self,
@@ -457,23 +516,29 @@ class StatCard(Card):
 
 
 def primary_button(parent, text: str, command=None, **kw) -> ctk.CTkButton:
-    return ctk.CTkButton(parent, text=text, command=command, height=40, corner_radius=10,
-                         fg_color=t.PRIMARY, hover_color=t.PRIMARY_DARK, text_color=t.WHITE,
-                         font=t.font(13, "bold"), cursor="hand2", **kw)
+    options = dict(height=40, corner_radius=10, fg_color=t.PRIMARY,
+                   hover_color=t.PRIMARY_DARK, text_color=t.WHITE,
+                   font=t.font(13, "bold"), cursor="hand2")
+    options.update(kw)
+    return ctk.CTkButton(parent, text=text, command=command, **options)
 
 
 def secondary_button(parent, text: str, command=None, **kw) -> ctk.CTkButton:
-    return ctk.CTkButton(parent, text=text, command=command, height=40, corner_radius=10,
-                         fg_color=t.WHITE, hover_color=t.PRIMARY_LIGHT, text_color=t.PRIMARY,
-                         border_width=1, border_color=t.PRIMARY, font=t.font(13, "bold"),
-                         cursor="hand2", **kw)
+    options = dict(height=40, corner_radius=10, fg_color=t.WHITE,
+                   hover_color=t.PRIMARY_LIGHT, text_color=t.PRIMARY,
+                   border_width=1, border_color=t.PRIMARY,
+                   font=t.font(13, "bold"), cursor="hand2")
+    options.update(kw)
+    return ctk.CTkButton(parent, text=text, command=command, **options)
 
 
 def danger_button(parent, text: str, command=None, **kw) -> ctk.CTkButton:
-    return ctk.CTkButton(parent, text=text, command=command, height=40, corner_radius=10,
-                         fg_color=t.WHITE, hover_color=t.DANGER_LIGHT, text_color=t.DANGER,
-                         border_width=1, border_color=t.DANGER, font=t.font(13, "bold"),
-                         cursor="hand2", **kw)
+    options = dict(height=40, corner_radius=10, fg_color=t.WHITE,
+                   hover_color=t.DANGER_LIGHT, text_color=t.DANGER,
+                   border_width=1, border_color=t.DANGER,
+                   font=t.font(13, "bold"), cursor="hand2")
+    options.update(kw)
+    return ctk.CTkButton(parent, text=text, command=command, **options)
 
 
 class Badge(ctk.CTkLabel):

@@ -6,6 +6,11 @@ from pathlib import Path
 APP_DIR_NAME = "DroneLeads"
 PREFS_FILE = "prefs.json"
 
+# Preferências novas: valores usados quando a chave ainda não foi gravada.
+DEFAULT_PREFS = {
+    "auto_move_on_copy": False,
+}
+
 
 def _prefs_path() -> Path:
     base = os.getenv("APPDATA") or os.getenv("XDG_CONFIG_HOME")
@@ -32,3 +37,18 @@ def save_prefs(data: dict) -> None:
         os.replace(tmp, path)
     except OSError:
         pass
+
+
+def get_pref(key: str, default=None):
+    data = load_prefs()
+    if key in data:
+        return data[key]
+    if key in DEFAULT_PREFS:
+        return DEFAULT_PREFS[key]
+    return default
+
+
+def set_pref(key: str, value) -> None:
+    data = load_prefs()
+    data[key] = value
+    save_prefs(data)

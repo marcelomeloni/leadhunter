@@ -22,10 +22,19 @@ DANGER_LIGHT = "#FEE2E2"
 RADIUS = 14
 
 
+_FONT_CACHE: dict[tuple[int, str], ctk.CTkFont] = {}
+
+
 def font(size: int = 13, weight: str = "normal") -> ctk.CTkFont:
-    return ctk.CTkFont(family="Segoe UI", size=size, weight=weight)
+    key = (int(size), str(weight))
+    cached = _FONT_CACHE.get(key)
+    if cached is None:
+        cached = ctk.CTkFont(family="Segoe UI", size=size, weight=weight)
+        _FONT_CACHE[key] = cached
+    return cached
 
 
 def setup() -> None:
+    _FONT_CACHE.clear()
     ctk.set_appearance_mode("light")
     ctk.set_default_color_theme("blue")
