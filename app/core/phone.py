@@ -65,3 +65,25 @@ def classify_br_phone(raw) -> PhoneInfo:
         return PhoneInfo(f"+55{digits}", "landline", ddd)
 
     return PhoneInfo(None, "invalid", None)
+
+
+def whatsapp_digits(raw) -> str | None:
+    """Retorna apenas dígitos prontos para ``wa.me``, com DDI 55 quando faltar.
+
+    Remove símbolos, aceita ``+55`` já presente e descarta números de serviço
+    (0800/0300/etc.). Retorna ``None`` quando não há um número copiável.
+    """
+    info = classify_br_phone(raw)
+    if info.e164:
+        return info.e164.lstrip("+")
+    if info.kind == "service":
+        return None
+
+    digits = re.sub(r"\D", "", str(raw or ""))
+    if not digits:
+        return None
+    if digits.startswith("55") and len(digits) in (12, 13):
+        return digits
+    if len(digits) in (10, 11):
+        return f"55{digits}"
+    return None

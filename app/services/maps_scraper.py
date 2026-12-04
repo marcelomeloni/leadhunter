@@ -27,11 +27,13 @@ from app.core.filters import (
 from app.core.freshness import needs_detail
 from app.core.frontier import (
     ColdCells,
+    EmptyCells,
     PriorityFrontier,
     TermStats,
     YieldMonitor,
     card_key,
     cell_priority,
+    has_full_results,
     should_subdivide,
 )
 from app.core.parsing import (
@@ -70,7 +72,17 @@ from app.services.search_strategy import (
     haversine_km,
     parse_place_coords,
 )
+from app.services.site_probe_worker import empty_state, enrich_existing_sites
 from app.services.whatsapp_probe import find_whatsapp_on_site
+
+DEFAULT_TERM_STOP_WINDOW = 8
+DEFAULT_ADAPTIVE_RANK_AFTER = 20
+DEFAULT_EMPTY_CELL_TOP_TERMS = 2
+DEFAULT_QUERY_DELAY = (4.0, 12.0)
+DEFAULT_LONG_PAUSE_EVERY = (20, 30)
+DEFAULT_LONG_PAUSE = (30.0, 60.0)
+DEFAULT_SCROLL_PAUSE = (0.25, 0.7)
+DEFAULT_CELL_CACHE_DAYS = 14
 
 SELECTORS = {
     "feed": 'div[role="feed"]',
@@ -173,6 +185,16 @@ def _to_float(value) -> float:
 def _to_int(value) -> int:
     digits = re.sub(r"\D", "", str(value or ""))
     return int(digits) if digits else 0
+
+
+def _pair(value, default: tuple[float, float]) -> tuple[float, float]:
+    """Normaliza um par configurável ``(mínimo, máximo)`` com fallback."""
+    if isinstance(value, (int, float)):
+        return (float(value), float(value))
+    if isinstance(value, (list, tuple)) and len(value) == 2:
+        low, high = float(value[0]), float(value[1])
+        return (min(low, high), max(low, high))
+    return default
 
 
 def _clean_name(name) -> str:
@@ -333,9 +355,11 @@ async def _scroll_until_stable(
     max_cards: int = 120,
     cap_is_exhausted: bool = False,
     min_relevance: float = 0.30,
+    scroll_pause: tuple[float, float] = DEFAULT_SCROLL_PAUSE,
 ) -> tuple[bool, bool, bool]:
-    """Rola o feed; retorna ``(exhausted, capped, noisy)``.
+    """Rola o feed até o fim (ou o teto); retorna ``(exhausted, capped, noisy)``.
 
+    Cada rolagem tem uma pausa curta e aleatória para imitar leitura humana.
     Aborta cedo quando a sonda de relevância nos primeiros ~20 cards fica
     abaixo de ``min_relevance`` e encerra ao atingir ``max_cards``.
     """
@@ -358,9 +382,12 @@ async def _scroll_until_stable(
         try:
             if has_feed:
                 await feed.hover()
-            await page.mouse.wheel(0, random.randint(1800, 2800))
+            await page.mouse.wheel(0, random.randint(1500, 3000))
         except Exception:
             pass
+        low, high = scroll_pause
+        if high > 0:
+            await asyncio.sleep(random.uniform(max(low, 0.0), max(high, low)))
         after = await _wait_for_growth(page, before)
         if after > before:
             stable = 0
@@ -506,6 +533,7 @@ async def _scrape_cell(
     events,
     max_cards: int = 120,
     cap_is_exhausted: bool = False,
+    scroll_pause: tuple[float, float] = DEFAULT_SCROLL_PAUSE,
 ) -> CellResult:
     cell = query.cell
     events.put(
@@ -565,6 +593,7 @@ async def _scrape_cell(
         events,
         max_cards=max_cards,
         cap_is_exhausted=cap_is_exhausted,
+        scroll_pause=scroll_pause,
     )
     if stop.is_set():
         exhausted, capped = True, False
@@ -785,6 +814,7 @@ def _prepare_pending(
     discarded: dict[str, int],
     cell_stats: dict,
     events,
+    announce: bool = True,
 ) -> tuple[int, list[dict], int]:
     inside, candidates, pre_discarded, no_coords = prefilter_cards(
         cards, min_rating, min_reviews, center, radius_km
@@ -810,13 +840,14 @@ def _prepare_pending(
                 f"{detail_skipped} lugar(es) já conhecido(s): detalhe pulado.",
             )
         )
-    events.put(
-        Event(
-            "log",
-            f"{len(pending)} candidato(s) para detalhar; "
-            f"{sum(discarded.values())} já descartado(s).",
+    if announce:
+        events.put(
+            Event(
+                "log",
+                f"{len(pending)} candidato(s) para detalhar; "
+                f"{sum(discarded.values())} já descartado(s).",
+            )
         )
-    )
     return len(inside), pending, detail_skipped
 
 
@@ -844,22 +875,88 @@ async def _enrich_and_save(
     telemetry: TelemetryWriter | None = None,
     concurrency: AdaptiveConcurrency | None = None,
     target_city: str = "",
+    work_queue: asyncio.Queue | None = None,
+    total_state: dict | None = None,
+    emit_progress: bool = True,
 ) -> None:
-    candidates.sort(key=prelim_score, reverse=True)
-    if not candidates:
-        events.put(Event("progress", 1.0))
-        return
+    """Detalha, valida e salva candidatos com fila e consumidor único.
 
+    Quando ``work_queue`` é informado, a função consome a fila enquanto a
+    busca ainda a alimenta (pipeline concorrente) e encerra ao receber ``None``.
+    ``total_state`` permite que o produtor atualize o total de candidatos e
+    sinalize ``done`` para liberar os workers adaptativos.
+    """
+    external = work_queue is not None
     concurrency = concurrency or AdaptiveConcurrency()
-    work: asyncio.Queue = asyncio.Queue()
-    for card in candidates:
-        work.put_nowait(card)
-    results: list[tuple[dict, bool]] = []
+    if not external:
+        candidates.sort(key=prelim_score, reverse=True)
+        if not candidates:
+            if emit_progress:
+                events.put(Event("progress", 1.0))
+            return
+
+    work = work_queue if external else asyncio.Queue()
+    if not external:
+        for card in candidates:
+            work.put_nowait(card)
+        total_state = {"total": len(candidates), "done": False}
+    total_state = total_state if total_state is not None else {}
+
+    results: asyncio.Queue = asyncio.Queue()
     processed = 0
-    total = len(candidates)
+
+    async def handle(card: dict) -> None:
+        nonlocal processed
+        t0 = time.monotonic()
+        item, failed = await _enrich(context, card, events, stop)
+        ms = round((time.monotonic() - t0) * 1000)
+        if failed:
+            concurrency.record_failure()
+        else:
+            concurrency.record_success()
+        if telemetry is not None:
+            missing = [
+                field
+                for field in ("tel_raw", "site", "endereco")
+                if not item.get(field)
+            ]
+            telemetry.record_detail(
+                str(item.get("place_id") or ""),
+                not failed,
+                missing,
+                ms,
+            )
+        await results.put((item, failed))
+        processed += 1
+        if emit_progress:
+            total = max(int(total_state.get("total") or 0), processed, 1)
+            span = 1.0 - progress_base
+            events.put(
+                Event(
+                    "progress",
+                    min(progress_base + span * processed / total, 0.99),
+                )
+            )
 
     async def worker(worker_idx: int) -> None:
-        nonlocal processed
+        if external:
+            while not stop.is_set():
+                if (
+                    worker_idx >= concurrency.current
+                    and not total_state.get("done")
+                ):
+                    await asyncio.sleep(0.12)
+                    continue
+                card = await work.get()
+                if card is None:
+                    try:
+                        work.put_nowait(None)
+                    except Exception:
+                        pass
+                    return
+                await handle(card)
+            return
+
         while not stop.is_set():
             if worker_idx >= concurrency.current:
                 if work.empty():
@@ -870,78 +967,65 @@ async def _enrich_and_save(
                 card = work.get_nowait()
             except asyncio.QueueEmpty:
                 return
-            t0 = time.monotonic()
-            item, failed = await _enrich(context, card, events, stop)
-            ms = round((time.monotonic() - t0) * 1000)
-            if failed:
-                concurrency.record_failure()
-            else:
-                concurrency.record_success()
-            if telemetry is not None:
-                missing = [
-                    field
-                    for field in ("tel_raw", "site", "endereco")
-                    if not item.get(field)
-                ]
-                telemetry.record_detail(
-                    str(item.get("place_id") or ""),
-                    not failed,
-                    missing,
-                    ms,
-                )
-            results.append((item, failed))
-            processed += 1
-            span = 1.0 - progress_base
-            events.put(
-                Event(
-                    "progress",
-                    min(progress_base + span * processed / total, 0.99),
-                )
-            )
+            await handle(card)
 
+    async def consume() -> None:
+        while True:
+            payload = await results.get()
+            if payload is None:
+                return
+            item, failed = payload
+            if failed:
+                counters["detail_failed"] += 1
+            if target_city and not city_matches(
+                item.get("cidade"), item.get("endereco"), target_city
+            ):
+                discarded["outra_cidade"] += 1
+                emit_stats()
+                continue
+            if not category_ok(item.get("categoria")):
+                discarded["categoria_excluida"] += 1
+                emit_stats()
+                continue
+            reason = _discard_reason(item, min_rating, min_reviews)
+            if reason:
+                discarded[reason] += 1
+                emit_stats()
+                continue
+            probe = None
+            if _needs_site_probe(item, whatsapp_mode):
+                probe = await find_whatsapp_on_site(item["site"])
+                if probe.get("numbers"):
+                    events.put(
+                        Event(
+                            "log",
+                            f"WhatsApp no site de {item.get('nome', '?')}.",
+                        )
+                    )
+            reason = apply_whatsapp_policy(item, whatsapp_mode, probe)
+            if reason:
+                discarded[reason] += 1
+                emit_stats()
+                continue
+            outcome, _ = store.upsert(item)
+            if outcome == "new":
+                counters["new"] += 1
+                if item.get("contactavel") or item.get("tel"):
+                    counters["useful_new"] = counters.get("useful_new", 0) + 1
+                events.put(Event("lead", item))
+            else:
+                counters["dup"] += 1
+            emit_stats()
+
+    consumer = asyncio.create_task(consume())
     await asyncio.gather(
         *(asyncio.create_task(worker(idx)) for idx in range(concurrency.max_workers)),
         return_exceptions=True,
     )
-
-    for item, failed in results:
-        if failed:
-            counters["detail_failed"] += 1
-        if target_city and not city_matches(
-            item.get("cidade"), item.get("endereco"), target_city
-        ):
-            discarded["outra_cidade"] += 1
-            continue
-        if not category_ok(item.get("categoria")):
-            discarded["categoria_excluida"] += 1
-            continue
-        reason = _discard_reason(item, min_rating, min_reviews)
-        if reason:
-            discarded[reason] += 1
-            continue
-        probe = None
-        if _needs_site_probe(item, whatsapp_mode):
-            probe = await find_whatsapp_on_site(item["site"])
-            if probe.get("numbers"):
-                events.put(
-                    Event(
-                        "log",
-                        f"WhatsApp no site de {item.get('nome', '?')}.",
-                    )
-                )
-        reason = apply_whatsapp_policy(item, whatsapp_mode, probe)
-        if reason:
-            discarded[reason] += 1
-            emit_stats()
-            continue
-        outcome, _ = store.upsert(item)
-        if outcome == "new":
-            counters["new"] += 1
-            events.put(Event("lead", item))
-        else:
-            counters["dup"] += 1
-        emit_stats()
-    events.put(Event("progress", 1.0))
+    await results.put(None)
+    await consumer
+    if emit_progress:
+        events.put(Event("progress", 1.0))
     emit_stats()
 
 
@@ -994,7 +1078,7 @@ async def _refilter_from_cache_body(
         "resumed": 0,
         "saturation": SATURATION,
     }
-    counters = {"new": 0, "dup": 0, "detail_failed": 0}
+    counters = {"new": 0, "dup": 0, "detail_failed": 0, "useful_new": 0}
     detail_skipped = 0
     found = 0
     found_raw = store.raw_count()
@@ -1013,6 +1097,14 @@ async def _refilter_from_cache_body(
             "yield_stopped": False,
             "new": counters["new"],
             "duplicates": counters["dup"],
+            "useful_new": counters.get("useful_new", 0),
+            "new_per_search": 0.0,
+            "useful_per_search": 0.0,
+            "searches_saved": 0,
+            "empty_cells": 0,
+            "term_stops": 0,
+            "reranked": 0,
+            "site_probe": empty_state(),
             "stopped": stop.is_set(),
             "radius_km": radius_km,
             "center": (
@@ -1230,9 +1322,37 @@ async def capture(
     yield_stopped = False
     budget_stopped = False
     blocked_stopped = False
-    query_delay = params.get("query_delay", (2.0, 5.0))
+    query_delay = _pair(params.get("query_delay"), DEFAULT_QUERY_DELAY)
+    long_pause_every = _pair(
+        params.get("long_pause_every"), DEFAULT_LONG_PAUSE_EVERY
+    )
+    long_pause_range = _pair(
+        params.get("long_pause_range"), DEFAULT_LONG_PAUSE
+    )
+    scroll_pause = _pair(params.get("scroll_pause"), DEFAULT_SCROLL_PAUSE)
+    term_stop_window = int(
+        params.get("term_stop_window", DEFAULT_TERM_STOP_WINDOW)
+    )
+    adaptive_rank_after = int(
+        params.get("adaptive_rank_after", DEFAULT_ADAPTIVE_RANK_AFTER)
+    )
+    empty_cell_top_terms = int(
+        params.get("empty_cell_top_terms", DEFAULT_EMPTY_CELL_TOP_TERMS)
+    )
+    cell_cache_days = int(
+        params.get("cell_cache_days", DEFAULT_CELL_CACHE_DAYS)
+    )
+    site_probe_enabled = bool(params.get("site_probe", True))
+    site_probe_limit = int(params.get("site_probe_limit", 60))
+    site_probe_concurrency = int(params.get("site_probe_concurrency", 3))
+    site_probe_seconds = float(params.get("site_probe_seconds", 90.0))
     backoff_base = float(params.get("backoff_base", 20.0))
-    counters = {"new": 0, "dup": 0, "detail_failed": 0}
+    counters = {
+        "new": 0,
+        "dup": 0,
+        "detail_failed": 0,
+        "useful_new": 0,
+    }
     discarded = _init_discarded()
     query_records: list[dict] = []
     cell_stats = {
@@ -1244,8 +1364,19 @@ async def capture(
         "no_coords": 0,
         "resumed": 0,
         "cached_skipped": 0,
+        "saved": 0,
+        "empty_cells": 0,
+        "term_stops": 0,
+        "reranked": 0,
         "saturation": SATURATION,
     }
+    site_stats = empty_state()
+    term_stats = TermStats(stop_window=max(term_stop_window, 0))
+    empty_cells = EmptyCells(
+        top_terms=min(
+            max(empty_cell_top_terms, 1), max(len(terms), 1)
+        )
+    )
     center: tuple[float, float] | None = None
     planned_queries = 0
     resume_id = params.get("resume_capture_id")
@@ -1254,8 +1385,15 @@ async def capture(
     recent_cells: set[tuple[str, str]] = (
         set()
         if params.get("ignore_cell_cache")
-        else store.recent_completed_cells(max_age_days=14)
+        else store.recent_completed_cells(max_age_days=cell_cache_days)
     )
+    cached_empty_cells: set[str] = (
+        set()
+        if params.get("ignore_cell_cache")
+        else store.recent_empty_cells(max_age_days=cell_cache_days)
+    )
+    for cell_key in cached_empty_cells:
+        empty_cells.mark_empty(cell_key)
 
     if not terms:
         raise RuntimeError(
@@ -1269,6 +1407,8 @@ async def capture(
     def snapshot() -> dict:
         cells = dict(cell_stats)
         cells["planned"] = planned_queries
+        executed = max(int(cell_stats["executed"]), 0)
+        useful_new = int(counters.get("useful_new", 0))
         return {
             "found": found,
             "found_raw": found_raw,
@@ -1281,6 +1421,18 @@ async def capture(
             "blocked_stopped": blocked_stopped,
             "new": counters["new"],
             "duplicates": counters["dup"],
+            "useful_new": useful_new,
+            "new_per_search": (
+                round(counters["new"] / executed, 2) if executed else 0.0
+            ),
+            "useful_per_search": (
+                round(useful_new / executed, 2) if executed else 0.0
+            ),
+            "searches_saved": int(cell_stats["saved"]),
+            "empty_cells": int(cell_stats["empty_cells"]),
+            "term_stops": int(cell_stats["term_stops"]),
+            "reranked": int(cell_stats["reranked"]),
+            "site_probe": dict(site_stats),
             "stopped": stopped or stop.is_set(),
             "radius_km": radius_km,
             "center": (
@@ -1318,8 +1470,24 @@ async def capture(
     events.put(Event("progress", 0.01))
     emit_stats()
 
+    detail_task = None
+    site_task = None
     async with async_playwright() as playwright:
         browser = await _launch_browser(playwright)
+
+        if site_probe_enabled and site_probe_limit > 0:
+            site_task = asyncio.create_task(
+                enrich_existing_sites(
+                    store,
+                    events,
+                    stop,
+                    limit=site_probe_limit,
+                    concurrency=site_probe_concurrency,
+                    max_seconds=site_probe_seconds,
+                    state=site_stats,
+                    on_update=emit_stats,
+                )
+            )
 
         try:
             context = await _open_context(browser)
@@ -1365,40 +1533,103 @@ async def capture(
                     window=max(12, len(phase1) * 2),
                     min_queries=max(20, len(initial_queries) // 2),
                 )
-                term_stats = TermStats()
                 cold_cells = ColdCells()
                 backoff = Backoff(base=backoff_base)
                 breaker = CircuitBreaker(max_blocks=3)
-                concurrency = AdaptiveConcurrency()
+                concurrency = AdaptiveConcurrency(max_workers=1)
                 term_rank_map = {
                     term.casefold(): idx / max(len(terms), 1)
                     for idx, term in enumerate(terms)
                 }
 
+                def refresh_rankings(announce: bool = True) -> None:
+                    ranked = term_stats.ranked_terms(terms)
+                    total = max(len(ranked), 1)
+                    term_rank_map.clear()
+                    term_rank_map.update(
+                        {
+                            term.casefold(): idx / total
+                            for idx, term in enumerate(ranked)
+                        }
+                    )
+                    if not announce:
+                        return
+                    cell_stats["reranked"] += 1
+                    top = ", ".join(ranked[:3])
+                    events.put(
+                        Event(
+                            "log",
+                            "Ranking adaptativo atualizado (leads novos/busca): "
+                            f"{top}.",
+                        )
+                    )
+
+                def priority_for(
+                    item: CellQuery, parent_new_ratio: float = 0.5
+                ) -> float:
+                    dist_km = haversine_km(
+                        center[0], center[1], item.cell.lat, item.cell.lng
+                    )
+                    phase = 1 if item.term.casefold() in phase1_keys else 2
+                    return cell_priority(
+                        parent_new_ratio,
+                        item.cell.depth,
+                        dist_km,
+                        radius_km,
+                        phase=phase,
+                        term_rank=term_rank_map.get(item.term.casefold(), 0.0),
+                    )
+
                 def enqueue(queries: list[CellQuery], parent_new_ratio: float) -> None:
                     for item in queries:
                         if term_stats.is_dead(item.term):
+                            cell_stats["saved"] += 1
                             continue
                         if cold_cells.is_cold(item.cell.key, item.term, phase1):
+                            cell_stats["saved"] += 1
                             continue
-                        dist_km = haversine_km(
-                            center[0], center[1], item.cell.lat, item.cell.lng
+                        if empty_cells.is_empty(item.cell.key):
+                            cell_stats["saved"] += 1
+                            continue
+                        frontier.push(
+                            item, priority_for(item, parent_new_ratio)
                         )
-                        phase = 1 if item.term.casefold() in phase1_keys else 2
-                        priority = cell_priority(
-                            parent_new_ratio,
-                            item.cell.depth,
-                            dist_km,
-                            radius_km,
-                            phase=phase,
-                            term_rank=term_rank_map.get(item.term.casefold(), 0.0),
-                        )
-                        frontier.push(item, priority)
 
+                refresh_rankings(announce=False)
                 enqueue(initial_queries, 1.0)
-                cards: list[dict] = []
+                prepared_ids: set[str] = set()
+                detail_work: asyncio.Queue = asyncio.Queue()
+                detail_state = {"total": 0, "done": False}
+                # Pipeline produtor-consumidor: a busca alimenta a fila e o
+                # detalhamento/salvamento acontece ao mesmo tempo.
+                detail_task = asyncio.create_task(
+                    _enrich_and_save(
+                        context,
+                        [],
+                        store,
+                        min_rating,
+                        min_reviews,
+                        whatsapp_mode,
+                        events,
+                        stop,
+                        discarded,
+                        counters,
+                        emit_stats,
+                        progress_base=0.0,
+                        telemetry=telemetry,
+                        concurrency=concurrency,
+                        target_city=target_city,
+                        work_queue=detail_work,
+                        total_state=detail_state,
+                        emit_progress=False,
+                    )
+                )
                 search_progress = 0.0
                 search_t0 = time.monotonic()
+                low_long, high_long = long_pause_every
+                next_long_pause = random.randint(
+                    max(int(low_long), 1), max(int(high_long), 1)
+                )
                 while frontier:
                     if stop.is_set():
                         stopped = True
@@ -1416,13 +1647,22 @@ async def capture(
                         break
                     query = frontier.pop()
                     if term_stats.is_dead(query.term):
+                        cell_stats["saved"] += 1
+                        continue
+                    ranked_terms = term_stats.ranked_terms(terms)
+                    if empty_cells.should_skip(
+                        query.cell.key, query.term, ranked_terms
+                    ):
+                        cell_stats["saved"] += 1
                         continue
                     if cold_cells.is_cold(query.cell.key, query.term, phase1):
+                        cell_stats["saved"] += 1
                         continue
                     cell_key_str = _cell_key_str(query.cell)
                     run_key = (query.term.casefold(), cell_key_str)
                     if run_key in completed_runs:
                         cell_stats["resumed"] += 1
+                        cell_stats["saved"] += 1
                         prev = completed_runs[run_key]
                         prev_cards = int(prev.get("n_cards") or 0)
                         prev_new = int(prev.get("n_new") or 0)
@@ -1448,12 +1688,14 @@ async def capture(
                         continue
                     if run_key in recent_cells:
                         cell_stats["cached_skipped"] += 1
+                        cell_stats["saved"] += 1
                         emit_stats()
                         continue
                     cell_stats["executed"] += 1
                     record = {
                         **query.as_dict(),
                         "found": 0,
+                        "new": 0,
                         "error": "",
                         "exhausted": False,
                         "capped": False,
@@ -1474,6 +1716,29 @@ async def capture(
                         low, high = query_delay
                         if high > 0:
                             await asyncio.sleep(random.uniform(low, high))
+                    if (
+                        cell_stats["executed"] >= next_long_pause
+                        and long_pause_range[1] > 0
+                        and not stop.is_set()
+                    ):
+                        pause = random.uniform(
+                            long_pause_range[0], long_pause_range[1]
+                        )
+                        events.put(
+                            Event(
+                                "log",
+                                f"Pausa humana de {pause:.0f}s após "
+                                f"{cell_stats['executed']} busca(s).",
+                            )
+                        )
+                        slept = 0.0
+                        while slept < pause and not stop.is_set():
+                            step = min(1.0, pause - slept)
+                            await asyncio.sleep(step)
+                            slept += step
+                        next_long_pause = cell_stats["executed"] + random.randint(
+                            max(int(low_long), 1), max(int(high_long), 1)
+                        )
                     try:
                         result = await _scrape_cell(
                             page,
@@ -1482,6 +1747,7 @@ async def capture(
                             events,
                             max_cards=max_cards,
                             cap_is_exhausted=not is_phase1,
+                            scroll_pause=scroll_pause,
                         )
                     except Exception as exc:
                         result = CellResult(
@@ -1520,19 +1786,7 @@ async def capture(
                                 f"{delay:.1f}s e reduzindo workers para {concurrency.current}.",
                             )
                         )
-                        dist_km = haversine_km(
-                            center[0], center[1], query.cell.lat, query.cell.lng
-                        )
-                        frontier.requeue(
-                            query,
-                            cell_priority(
-                                0.5,
-                                query.cell.depth,
-                                dist_km,
-                                radius_km,
-                                phase=1 if is_phase1 else 2,
-                            ),
-                        )
+                        frontier.requeue(query, priority_for(query, 0.5))
                         slept = 0.0
                         while slept < delay and not stop.is_set():
                             step = min(0.5, delay - slept)
@@ -1556,17 +1810,25 @@ async def capture(
                         )
                     if result.cards:
                         store.cache_cards(result.cards)
-                    elif not result.error and query.term.casefold() in phase1_keys:
-                        cold_cells.mark_cold(query.cell.key, query.term)
+                    elif not result.error:
+                        empty_cells.record_zero(query.cell.key, query.term)
+                        if query.term.casefold() in phase1_keys:
+                            cold_cells.mark_cold(query.cell.key, query.term)
                     found_raw += len(result.cards)
-                    cards.extend(result.cards)
-                    found = len(cards)
 
                     current_ids = {
                         key
                         for card in result.cards
                         if (key := card_key(card))
                     }
+                    fresh_cards = _dedupe_cards(
+                        [
+                            card
+                            for card in result.cards
+                            if (key := card_key(card))
+                            and key not in seen_card_ids
+                        ]
+                    )
                     new_count = len(current_ids - seen_card_ids)
                     new_ratio = (new_count / len(current_ids)) if current_ids else 0.0
                     elapsed = max(time.monotonic() - search_t0, 0.1)
@@ -1609,6 +1871,38 @@ async def capture(
                         saturation=SATURATION,
                     )
                     seen_card_ids.update(current_ids)
+                    if fresh_cards:
+                        cell_found, fresh_candidates, skipped = _prepare_pending(
+                            fresh_cards,
+                            store,
+                            min_rating,
+                            min_reviews,
+                            center,
+                            radius_km,
+                            discarded,
+                            cell_stats,
+                            events,
+                            announce=False,
+                        )
+                        found += cell_found
+                        detail_skipped += skipped
+                        prepared_ids.update(
+                            key
+                            for card in fresh_cards
+                            if (key := card_key(card))
+                        )
+                        if fresh_candidates:
+                            for candidate in fresh_candidates:
+                                detail_work.put_nowait(candidate)
+                            detail_state["total"] += len(fresh_candidates)
+                            if cell_stats["executed"] % 20 == 0:
+                                events.put(
+                                    Event(
+                                        "log",
+                                        f"{detail_state['total']} candidato(s) "
+                                        "em detalhamento/salvamento em paralelo.",
+                                    )
+                                )
                     yield_monitor.record(new_count, len(current_ids))
                     term_stats.record(query.term, new_count, len(current_ids))
                     telemetry.record_cell(
@@ -1623,6 +1917,63 @@ async def capture(
                     telemetry.record_yield(yield_monitor.ratio())
                     if result.noisy:
                         term_stats.mark_noisy(query.term)
+                    if (
+                        not term_stats.is_stopped(query.term)
+                        and term_stats.should_stop_recent(query.term)
+                    ):
+                        term_stats.mark_stopped(query.term)
+                        cell_stats["term_stops"] += 1
+                        term_cf = query.term.casefold()
+                        removed = frontier.drop(
+                            lambda item: item.term.casefold() == term_cf
+                        )
+                        cell_stats["saved"] += removed
+                        events.put(
+                            Event(
+                                "log",
+                                f"Termo «{query.term}» encerrado nesta cidade: "
+                                f"últimas {term_stop_window} célula(s) sem lead "
+                                f"novo; {removed} busca(s) poupada(s).",
+                            )
+                        )
+                    if not result.cards and not result.error:
+                        ranked_now = term_stats.ranked_terms(terms)
+                        if empty_cells.maybe_mark_empty(
+                            query.cell.key, ranked_now
+                        ):
+                            cell_stats["empty_cells"] += 1
+                            store.mark_empty_cell(
+                                capture_id, cell_key_str, query.term
+                            )
+                            removed = frontier.drop(
+                                lambda item: item.cell.key == query.cell.key
+                            )
+                            cell_stats["saved"] += removed
+                            events.put(
+                                Event(
+                                    "log",
+                                    "Célula vazia nos termos líderes: "
+                                    f"{query.cell.key} marcada como "
+                                    f"«célula vazia»; {removed} busca(s) "
+                                    "poupada(s).",
+                                )
+                            )
+                    if (
+                        adaptive_rank_after > 0
+                        and cell_stats["executed"] % adaptive_rank_after == 0
+                    ):
+                        refresh_rankings()
+                        moved = frontier.reorder(
+                            lambda item: priority_for(item, new_ratio)
+                        )
+                        if moved:
+                            events.put(
+                                Event(
+                                    "log",
+                                    f"Fila reordenada por rendimento "
+                                    f"({moved} busca(s) pendente(s)).",
+                                )
+                            )
                     saturated_cell = (
                         not result.noisy
                         and (result.capped or len(result.cards) >= SATURATION)
@@ -1668,20 +2019,39 @@ async def capture(
                     stopped = True
 
                 if resume_id or cell_stats["cached_skipped"]:
-                    cards.extend(store.cached_cards(0.0, 0))
-                cards = _dedupe_cards(cards)
-                store.cache_cards(cards)
-                found, candidates, detail_skipped = _prepare_pending(
-                    cards,
-                    store,
-                    min_rating,
-                    min_reviews,
-                    center,
-                    radius_km,
-                    discarded,
-                    cell_stats,
-                    events,
-                )
+                    cached = _dedupe_cards(
+                        [
+                            card
+                            for card in store.cached_cards(0.0, 0)
+                            if (key := card_key(card))
+                            and key not in prepared_ids
+                        ]
+                    )
+                    if cached:
+                        cell_found, cached_candidates, skipped = _prepare_pending(
+                            cached,
+                            store,
+                            min_rating,
+                            min_reviews,
+                            center,
+                            radius_km,
+                            discarded,
+                            cell_stats,
+                            events,
+                            announce=False,
+                        )
+                        found += cell_found
+                        detail_skipped += skipped
+                        prepared_ids.update(
+                            key
+                            for card in cached
+                            if (key := card_key(card))
+                        )
+                        if cached_candidates:
+                            for candidate in cached_candidates:
+                                detail_work.put_nowait(candidate)
+                            detail_state["total"] += len(cached_candidates)
+
                 events.put(
                     Event(
                         "log",
@@ -1692,24 +2062,28 @@ async def capture(
                 )
                 emit_stats()
 
-                await _enrich_and_save(
-                    context,
-                    candidates,
-                    store,
-                    min_rating,
-                    min_reviews,
-                    whatsapp_mode,
-                    events,
-                    stop,
-                    discarded,
-                    counters,
-                    emit_stats,
-                    progress_base=0.6,
-                    telemetry=telemetry,
-                    concurrency=concurrency,
-                    target_city=target_city,
-                )
+                # Libera os workers e espera o que ainda está na fila terminar.
+                detail_state["done"] = True
+                await detail_work.put(None)
+                await detail_task
+                if site_task is not None:
+                    try:
+                        await site_task
+                    except Exception:
+                        pass
             except Exception:
+                if detail_task is not None and not detail_task.done():
+                    detail_task.cancel()
+                    try:
+                        await detail_task
+                    except BaseException:
+                        pass
+                if site_task is not None and not site_task.done():
+                    site_task.cancel()
+                    try:
+                        await site_task
+                    except BaseException:
+                        pass
                 await _save_debug(page, events, base_dir=store.db_path.parent)
                 raise
             finally:
@@ -1726,6 +2100,12 @@ async def capture(
                 await browser.close()
             except Exception:
                 pass
+            if site_task is not None and not site_task.done():
+                site_task.cancel()
+                try:
+                    await site_task
+                except BaseException:
+                    pass
             if owns_telemetry:
                 telemetry.close()
 

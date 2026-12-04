@@ -224,11 +224,23 @@ class LeadsRepo:
         return changed
 
     def reset_all(self) -> int:
-        """Apaga todos os leads, cache ``places_raw``, capturas e histórico."""
+        """Apaga leads, cache ``places_raw``, capturas e histórico do CRM.
+
+        Funis, etapas e modelos de mensagem são configuração e permanecem.
+        """
         with self._lock:
             row = self._conn.execute("SELECT COUNT(*) AS n FROM leads").fetchone()
             removed = int(row["n"]) if row else 0
-            for table in ("outreach", "cell_runs", "captures", "places_raw", "leads"):
+            for table in (
+                "eventos",
+                "lead_funil",
+                "outreach",
+                "cell_runs",
+                "empty_cells",
+                "captures",
+                "places_raw",
+                "leads",
+            ):
                 self._conn.execute(f"DELETE FROM {table}")
             self._conn.commit()
         return removed
@@ -422,6 +434,29 @@ class LeadsRepo:
             for row in rows
         }
 
+    def mark_empty_cell(
+        self, capture_id: int | None, cell_key: str, term: str, stamp: str
+    ) -> None:
+        """Registra no cache que a célula não tem resultados para os termos líderes."""
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO empty_cells (cell_key, capture_id, term, created_at) "
+                "VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(cell_key) DO UPDATE SET "
+                "capture_id=excluded.capture_id, term=excluded.term, "
+                "created_at=excluded.created_at",
+                (str(cell_key), capture_id, term, stamp),
+            )
+            self._conn.commit()
+
+    def recent_empty_cells(self, cutoff_iso: str) -> set[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT cell_key FROM empty_cells WHERE created_at >= ?",
+                (str(cutoff_iso),),
+            ).fetchall()
+        return {str(row["cell_key"]) for row in rows}
+
     def completed_cells(self, capture_id: int) -> set[tuple[str, str]]:
         return set(self.completed_cell_runs(capture_id))
 
@@ -523,6 +558,25 @@ class LeadsRepo:
                 (place_id,),
             ).fetchone()
         return _row_to_lead(row) if row else None
+
+    def get_by_hash(self, key: str) -> dict | None:
+        key = str(key or "").strip()
+        if not key:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT data_json, status, hash FROM leads WHERE hash=? LIMIT 1",
+                (key,),
+            ).fetchone()
+        return _row_to_lead(row) if row else None
+
+    def update_lead(self, item: dict) -> None:
+        """Sobrescreve os dados de um lead existente, preservando a chave."""
+        key = str(item.get("hash") or "").strip()
+        if not key:
+            return
+        with self._lock:
+            self._write(key, item)
 
     def stats(self) -> dict:
         with self._lock:

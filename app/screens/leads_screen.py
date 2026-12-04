@@ -443,9 +443,24 @@ class LeadsScreen(ctk.CTkFrame):
         self._build_stats()
         self._build_bar()
         self._build_table()
+        self._capture_poll_id = self.after(2000, self._poll_capture)
 
     def on_show(self) -> None:
         self._load()
+
+    def _poll_capture(self) -> None:
+        """Enquanto a captação roda, mantém a tabela atualizada sozinha."""
+        self._capture_poll_id = None
+        try:
+            top = self.winfo_toplevel()
+            if getattr(top, "capture_active", False) and self.winfo_ismapped():
+                self._load()
+        except Exception:
+            pass
+        try:
+            self._capture_poll_id = self.after(2000, self._poll_capture)
+        except Exception:
+            self._capture_poll_id = None
 
     def _load(self, force: bool = False) -> None:
         self._store.reload()

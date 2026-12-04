@@ -1,7 +1,9 @@
-"""Conexão e esquema SQLite do Drone Leads (biblioteca padrão, sem ORM)."""
+"""Conexão e esquema SQLite do LEAD HUNTER (biblioteca padrão, sem ORM)."""
 
 import sqlite3
 from pathlib import Path
+
+from app.data.migrations import SCHEMA_VERSION, migrate
 
 SCHEMA = """
 PRAGMA journal_mode = WAL;
@@ -46,6 +48,14 @@ CREATE TABLE IF NOT EXISTS cell_runs (
   PRIMARY KEY (capture_id, term, cell_key)
 );
 
+CREATE TABLE IF NOT EXISTS empty_cells (
+  cell_key TEXT PRIMARY KEY,
+  capture_id INTEGER,
+  term TEXT,
+  created_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_empty_cells_created ON empty_cells(created_at);
+
 CREATE TABLE IF NOT EXISTS outreach (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   lead_hash TEXT, channel TEXT, pacote TEXT, sent_at TEXT, resultado TEXT, obs TEXT
@@ -54,13 +64,15 @@ CREATE TABLE IF NOT EXISTS outreach (
 
 
 def connect(db_path: Path | str) -> sqlite3.Connection:
-    """Abre (ou cria) o banco, ativa WAL e garante o esquema."""
+    """Abre (ou cria) o banco, ativa WAL e aplica as migrações versionadas."""
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    existed = path.exists() and path.stat().st_size > 0
     conn = sqlite3.connect(str(path), timeout=30, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
-    conn.executescript(SCHEMA)
+    conn.execute("PRAGMA foreign_keys=ON")
+    migrate(conn, path, SCHEMA, existed=existed)
     conn.commit()
     return conn

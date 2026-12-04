@@ -11,6 +11,7 @@ from urllib.parse import quote
 
 from app.core.phone import classify_br_phone
 from app.core.scoring import lead_score
+from app.core.whatsapp import normalize_whatsapp_number
 from app.data.leads_repo import LeadsRepo
 
 APP_DIR_NAME = "DroneLeads"
@@ -206,6 +207,74 @@ class LeadStore:
     def get_by_place_id(self, place_id) -> dict | None:
         return self._repo.get_by_place_id(place_id)
 
+    def get_by_hash(self, key: str) -> dict | None:
+        return self._repo.get_by_hash(key)
+
+    def apply_site_probe(self, lead: dict, probe: dict) -> dict | None:
+        """Mescla contatos achados no site em um lead existente e recalcula score."""
+        key = str(lead.get("hash") or "").strip()
+        current = self._repo.get_by_hash(key) if key else None
+        if current is None:
+            return None
+        item = dict(current)
+        numbers = [
+            number
+            for raw in (probe.get("numbers") or [])
+            if (number := normalize_whatsapp_number(raw))
+        ]
+        if numbers:
+            item["wpp_numeros_site"] = numbers
+            item["wpp_numero"] = numbers[0]
+            item["wpp_status"] = "confirmado_site"
+            item["wpp_fonte"] = "site"
+            item["contactavel"] = True
+        instagram = [
+            str(handle).strip().lstrip("@")
+            for handle in (probe.get("instagram") or [])
+            if str(handle or "").strip()
+        ]
+        if instagram:
+            item["instagram"] = instagram[0]
+            item["instagram_perfis"] = instagram
+        emails = [
+            str(email).strip()
+            for email in (probe.get("emails") or [])
+            if str(email or "").strip()
+        ]
+        if emails:
+            item["email"] = emails[0]
+            item["emails"] = emails
+        item["site_probe_at"] = now_iso()
+        item = self._normalize(item)
+        item["hash"] = key
+        self._repo.update_lead(item)
+        return item
+
+    def leads_needing_site_probe(
+        self, max_age_days: int = 30, limit: int | None = None
+    ) -> list[dict]:
+        """Leads com site que ainda não tiveram contatos sondados (ou expiraram)."""
+        cutoff = (
+            datetime.now(timezone.utc) - timedelta(days=max(int(max_age_days), 0))
+        ).isoformat(timespec="seconds")
+        pending: list[dict] = []
+        for lead in self.leads():
+            if not str(lead.get("site") or "").strip():
+                continue
+            if (
+                lead.get("instagram")
+                and (lead.get("email") or lead.get("emails"))
+                and lead.get("wpp_status") == "confirmado_site"
+            ):
+                continue
+            probed_at = str(lead.get("site_probe_at") or "")
+            if probed_at and probed_at >= cutoff:
+                continue
+            pending.append(lead)
+            if limit and len(pending) >= int(limit):
+                break
+        return pending
+
     def touch_card(self, place_id, card: dict) -> bool:
         """Atualiza só os dados baratos do card, sem reabrir o detalhe."""
         return self._repo.touch_card(place_id, card, now_iso())
@@ -308,6 +377,17 @@ class LeadStore:
             datetime.now(timezone.utc) - timedelta(days=max_age_days)
         ).isoformat(timespec="seconds")
         return self._repo.recent_completed_cells(cutoff)
+
+    def mark_empty_cell(
+        self, capture_id: int | None, cell_key: str, term: str
+    ) -> None:
+        self._repo.mark_empty_cell(capture_id, cell_key, term, now_iso())
+
+    def recent_empty_cells(self, max_age_days: int = 14) -> set[str]:
+        cutoff = (
+            datetime.now(timezone.utc) - timedelta(days=max(int(max_age_days), 0))
+        ).isoformat(timespec="seconds")
+        return self._repo.recent_empty_cells(cutoff)
 
     def last_interrupted_capture(self) -> dict | None:
         return self._repo.last_interrupted_capture()

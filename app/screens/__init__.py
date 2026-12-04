@@ -1,5 +1,5 @@
 from app.screens.search_screen import SearchScreen
 from app.screens.leads_screen import LeadsScreen
-from app.screens.messages_screen import MessagesScreen
+from app.screens.negotiation_screen import NegotiationScreen
 
-__all__ = ["SearchScreen", "LeadsScreen", "MessagesScreen"]
+__all__ = ["SearchScreen", "LeadsScreen", "NegotiationScreen"]

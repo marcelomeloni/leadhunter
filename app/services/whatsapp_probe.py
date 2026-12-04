@@ -3,7 +3,7 @@
 import asyncio
 import urllib.request
 
-from app.core.whatsapp import site_probe_from_html
+from app.core.site_probe import merge_probe, probe_from_html
 
 CONTACT_PATHS = ("", "/contato", "/contact", "/fale-conosco", "/reservas")
 MAX_BYTES = 400_000
@@ -45,27 +45,46 @@ def _fetch_html(url: str, timeout: float) -> str | None:
         return None
 
 
-async def find_whatsapp_on_site(
+async def find_site_contacts(
     site: str, timeout: float = 8.0, max_pages: int = 4
 ) -> dict:
-    """Procura links ``wa.me``/``api.whatsapp.com`` na home e páginas de contato.
+    """Procura WhatsApp, Instagram e e-mails na home e páginas de contato.
 
-    Faz no máximo ``max_pages`` requisições, para assim que encontra um número.
-    Retorna ``{"numbers": [...], "shortlink": bool}``.
+    Faz no máximo ``max_pages`` requisições e para quando encontra os três
+    tipos de contato. Retorna chaves ``numbers``, ``shortlink``,
+    ``instagram`` e ``emails``.
     """
     base = _normalize_site(site)
+    merged = {
+        "numbers": [],
+        "shortlink": False,
+        "instagram": [],
+        "emails": [],
+    }
     if not base:
-        return {"numbers": [], "shortlink": False}
+        return merged
 
-    found: set[str] = set()
-    shortlink = False
     for path in CONTACT_PATHS[: max(1, max_pages)]:
         html = await asyncio.to_thread(_fetch_html, base + path, timeout)
         if not html:
             continue
-        probe = site_probe_from_html(html)
-        found.update(probe["numbers"])
-        shortlink = shortlink or probe["shortlink"]
-        if found:
+        merge_probe(merged, probe_from_html(html))
+        if (
+            merged["numbers"]
+            and merged["instagram"]
+            and merged["emails"]
+        ):
             break
-    return {"numbers": sorted(found), "shortlink": shortlink}
+    merged["numbers"] = sorted(set(merged["numbers"]))
+    return merged
+
+
+async def find_whatsapp_on_site(
+    site: str, timeout: float = 8.0, max_pages: int = 4
+) -> dict:
+    """Compatibilidade: retorna apenas os campos de WhatsApp da sonda."""
+    contacts = await find_site_contacts(site, timeout=timeout, max_pages=max_pages)
+    return {
+        "numbers": contacts.get("numbers") or [],
+        "shortlink": bool(contacts.get("shortlink")),
+    }
