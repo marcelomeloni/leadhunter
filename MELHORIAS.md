@@ -1038,7 +1038,7 @@ Higiene imediata:
 - [x] Categoria + score (7)
 - [x] Sonda de relevância (< 30% hospedagem nos primeiros ~20 cards) + teto de rolagem (120 base / 60 combinados)
 - [x] Modos com orçamento (Rápido ~40 / Padrão ~120 / Completo) + cache entre execuções (14 dias)
-- [ ] Pipeline produtor/consumidor (enriquecer enquanto busca)
+- [x] Pipeline produtor/consumidor (enriquecer enquanto busca)
 
 ### Sprint 5 — Robustez e geografia (1–2 semanas)
 - [x] `detect_block`, backoff, disjuntor, concorrência adaptativa (6)
