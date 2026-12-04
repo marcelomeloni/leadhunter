@@ -466,3 +466,16 @@ def test_budget_and_14_day_cell_cache(tmp_path, monkeypatch):
     assert store.last_interrupted_capture() is None
     assert store.recent_completed_cells() == set()
     store.close()
+
+
+def test_empty_cell_cache_roundtrip(tmp_path):
+    store = LeadStore(tmp_path / "leads.json")
+    key = "-22.7395,-45.5910,15.00"
+    store.mark_empty_cell(None, key, "pousada")
+    assert store.recent_empty_cells() == {key}
+    store.mark_empty_cell(7, key, "hotel")
+    assert store.recent_empty_cells() == {key}
+
+    store.reset_all()
+    assert store.recent_empty_cells() == set()
+    store.close()

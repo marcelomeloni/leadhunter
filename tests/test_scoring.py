@@ -52,3 +52,17 @@ def test_lead_score_and_badges():
     assert score_badge(top) == "🔥"
     assert score_badge(60.0) == "⭐"
     assert score_badge(40.0) == "•"
+
+
+def test_lead_score_prioritizes_phone_and_site():
+    base = {"nota": 4.5, "aval": 100, "wpp_status": "incerto"}
+    sem_contato = lead_score(base)
+    com_telefone = lead_score({**base, "tel": "+5512999999999"})
+    com_site = lead_score({**base, "site": "https://pousada.com.br"})
+    telefone_e_site = lead_score(
+        {**base, "tel": "+5512999999999", "site": "https://pousada.com.br"}
+    )
+    assert com_telefone > sem_contato
+    assert com_site > sem_contato
+    assert telefone_e_site > com_telefone
+    assert telefone_e_site > com_site
