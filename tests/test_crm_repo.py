@@ -151,6 +151,22 @@ def test_copy_phone_auto_moves_when_enabled(tmp_path):
     repo.close()
 
 
+def test_copy_phone_auto_move_never_goes_backward(tmp_path):
+    db_path = tmp_path / "leads.db"
+    (lead_hash,) = _seed(db_path, [_lead("Pousada Retorno")])
+    repo, funil = _repo(db_path)
+    repo.add_lead(lead_hash, funil)
+    stages = _stages(repo, funil)
+    repo.move_lead(lead_hash, funil, stages[3]["id"])  # Proposta
+    service = CrmService(repo, pref_getter=lambda key, default=None: True)
+
+    result = service.copy_phone(lead_hash, funil)
+    assert result["ok"] is True
+    assert result["moved"] is False
+    assert repo.get_card(lead_hash, funil)["etapa_nome"] == "Proposta"
+    repo.close()
+
+
 def test_copy_phone_rejects_missing_number(tmp_path):
     db_path = tmp_path / "leads.db"
     (lead_hash,) = _seed(db_path, [_lead("Pousada Sem Fone", tel="0800 123 4567")])
@@ -199,6 +215,24 @@ def test_import_does_not_duplicate_in_same_funnel(tmp_path):
     repo.close()
 
 
+def test_import_can_filter_by_nota(tmp_path):
+    db_path = tmp_path / "leads.db"
+    _seed(
+        db_path,
+        [
+            _lead("Pousada Nota Alta", nota=4.9),
+            _lead("Pousada Nota Baixa", nota=3.0),
+        ],
+    )
+    repo, funil = _repo(db_path)
+
+    assert repo.count_import_candidates(funil, min_nota=4.5) == 1
+    assert repo.import_leads(funil, min_nota=4.5) == 1
+    card = repo.list_cards(funil, repo.first_active_stage(funil)["id"])[0]
+    assert card["nome"] == "Pousada Nota Alta"
+    repo.close()
+
+
 def test_add_lead_imports_into_first_stage(tmp_path):
     db_path = tmp_path / "leads.db"
     (lead_hash,) = _seed(db_path, [_lead("Pousada I")])
@@ -230,6 +264,37 @@ def test_board_paginates_and_counts(tmp_path):
     all_cards = repo.list_cards(funil, first["id"], limit=10)
     assert len(all_cards) == 3
     assert all(card["lead_hash"] in hashes for card in all_cards)
+    repo.close()
+
+
+def test_board_page_returns_totals_and_limited_cards(tmp_path):
+    db_path = tmp_path / "leads.db"
+    hashes = _seed(
+        db_path,
+        [_lead("Pousada P1"), _lead("Pousada P2")],
+    )
+    repo, funil = _repo(db_path)
+    repo.import_leads(funil, lead_hashes=hashes)
+
+    board = repo.board_page(funil, default_limit=1)
+    first = next(stage for stage in board["etapas"] if stage["tipo"] == "ativo")
+    assert first["total"] == 2
+    assert len(board["cards"][first["id"]]) == 1
+    repo.close()
+
+
+def test_list_archived_and_restore(tmp_path):
+    db_path = tmp_path / "leads.db"
+    (lead_hash,) = _seed(db_path, [_lead("Pousada Arquivada")])
+    repo, funil = _repo(db_path)
+    repo.add_lead(lead_hash, funil)
+
+    assert repo.archive_leads(funil, [lead_hash]) == 1
+    archived = repo.list_archived(funil)
+    assert [card["hash"] for card in archived] == [lead_hash]
+
+    assert repo.archive_leads(funil, [lead_hash], archived=False) == 1
+    assert repo.list_archived(funil) == []
     repo.close()
 
 
