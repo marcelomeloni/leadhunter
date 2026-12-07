@@ -472,11 +472,12 @@ class CrmRepo:
         funil_id: int,
         cidade: str | None = None,
         min_score: float | None = None,
+        min_nota: float | None = None,
         busca: str | None = None,
         limite: int | None = None,
     ) -> list[dict]:
         where, params = self._candidate_filters(
-            funil_id, cidade, min_score, busca
+            funil_id, cidade, min_score, busca, min_nota
         )
         sql = (
             "SELECT l.hash, l.nome, l.cidade, l.nota, l.aval, l.tel, "
@@ -499,10 +500,11 @@ class CrmRepo:
         funil_id: int,
         cidade: str | None = None,
         min_score: float | None = None,
+        min_nota: float | None = None,
         busca: str | None = None,
     ) -> int:
         where, params = self._candidate_filters(
-            funil_id, cidade, min_score, busca
+            funil_id, cidade, min_score, busca, min_nota
         )
         sql = (
             "SELECT COUNT(*) AS n FROM leads l "
@@ -520,6 +522,7 @@ class CrmRepo:
         cidade: str | None,
         min_score: float | None,
         busca: str | None,
+        min_nota: float | None = None,
     ) -> tuple[str, list]:
         where = ["lf.lead_hash IS NULL"]
         params: list = [int(funil_id)]
@@ -529,6 +532,9 @@ class CrmRepo:
         if min_score is not None:
             where.append("COALESCE(l.score, 0) >= ?")
             params.append(float(min_score))
+        if min_nota is not None:
+            where.append("COALESCE(l.nota, 0) >= ?")
+            params.append(float(min_nota))
         if busca:
             term = f"%{_clean_name(busca)}%"
             where.append(
@@ -544,6 +550,7 @@ class CrmRepo:
         etapa_id: int | None = None,
         cidade: str | None = None,
         min_score: float | None = None,
+        min_nota: float | None = None,
         busca: str | None = None,
     ) -> int:
         with self._lock:
@@ -562,6 +569,7 @@ class CrmRepo:
                         funil_id,
                         cidade=cidade,
                         min_score=min_score,
+                        min_nota=min_nota,
                         busca=busca,
                     )
                 ]
@@ -649,15 +657,14 @@ class CrmRepo:
             "l.wpp_numero, l.site, l.site_dominio, l.grupo_id, l.score, "
             "l.data_json, e.nome AS etapa_nome, e.tipo AS etapa_tipo, "
             "e.cor AS etapa_cor, "
-            "COALESCE(g.grupo_total, 0) AS grupo_total "
+            # Subconsulta correlacionada: aproveita o índice de `grupo_id` e
+            # evita agregar a tabela `leads` inteira em cada card/etapa.
+            "CASE WHEN l.grupo_id IS NOT NULL AND TRIM(l.grupo_id) <> '' "
+            "  THEN (SELECT COUNT(*) FROM leads l2 WHERE l2.grupo_id = l.grupo_id) "
+            "  ELSE 0 END AS grupo_total "
             "FROM lead_funil lf "
             "JOIN leads l ON l.hash=lf.lead_hash "
             "JOIN etapas e ON e.id=lf.etapa_id "
-            "LEFT JOIN ("
-            "  SELECT grupo_id, COUNT(*) AS grupo_total FROM leads "
-            "  WHERE grupo_id IS NOT NULL AND TRIM(grupo_id) <> '' "
-            "  GROUP BY grupo_id"
-            ") g ON g.grupo_id = l.grupo_id "
         )
 
     def list_cards(
@@ -1153,6 +1160,19 @@ class CrmRepo:
             if self.archive_lead(lead_hash, funil_id, archived):
                 changed += 1
         return changed
+
+    def list_archived(self, funil_id: int, limit: int = 200) -> list[dict]:
+        """Cards arquivados do funil, mais recentes primeiro."""
+        sql = (
+            self._card_select()
+            + "WHERE lf.funil_id=? AND lf.arquivado_em IS NOT NULL "
+            "ORDER BY lf.arquivado_em DESC, l.nome COLLATE NOCASE LIMIT ?"
+        )
+        with self._lock:
+            rows = self._conn.execute(
+                sql, (int(funil_id), max(int(limit), 1))
+            ).fetchall()
+        return [self._card_from_row(row) for row in rows]
 
     # ---------------------------------------------------------------- grupos
     def group_units(self, lead_hash: str, funil_id: int | None = None) -> list[dict]:

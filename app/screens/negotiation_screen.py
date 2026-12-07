@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import queue
 import threading
+import tkinter as tk
 import webbrowser
-from datetime import datetime
 
 import customtkinter as ctk
 
@@ -15,6 +15,7 @@ from app.services.crm_service import CrmService, default_crm_db_path
 from app.storage import get_pref, set_pref
 from app.widgets import PageHeader, primary_button, secondary_button
 from app.widgets_negotiation import (
+    ArchivedDialog,
     BulkBar,
     DetailDrawer,
     FunnelDialog,
@@ -25,7 +26,7 @@ from app.widgets_negotiation import (
     Toast,
 )
 
-PAGE_SIZE = 50
+PAGE_SIZE = 20
 
 
 class NegotiationScreen(ctk.CTkFrame):
@@ -40,10 +41,12 @@ class NegotiationScreen(ctk.CTkFrame):
         self._stage_hashes: dict[int, list[str]] = {}
         self._cards_by_hash: dict[str, dict] = {}
         self._card_widgets: dict[str, LeadCard] = {}
+        self._column_scrolls: dict[int, ctk.CTkScrollableFrame] = {}
         self._limits: dict[int, int] = {}
         self._selected: set[str] = set()
         self._focused_hash: str | None = None
         self._drawer: DetailDrawer | None = None
+        self._card_menu: tk.Menu | None = None
         self._load_gen = 0
         self._search_after: str | None = None
         self._search_entry = None
@@ -55,8 +58,9 @@ class NegotiationScreen(ctk.CTkFrame):
         PageHeader(
             self,
             "Negociação",
-            "Clique no card para copiar o telefone. Ctrl+clique seleciona; "
-            "duplo clique abre os detalhes.",
+            "Clique foca; Ctrl+clique seleciona vários; duplo clique abre os "
+            "detalhes; Enter ou Copiar copia o telefone. Clique direito abre "
+            "mais ações.",
         ).grid(row=0, column=0, sticky="ew", pady=(0, 12))
 
         self._build_funnel_bar()
@@ -69,6 +73,14 @@ class NegotiationScreen(ctk.CTkFrame):
             self, orientation="horizontal", fg_color="transparent", height=520
         )
         self.board.grid(row=4, column=0, sticky="nsew")
+
+        self.loading = ctk.CTkLabel(
+            self, text="Carregando…", font=t.font(12, "bold"),
+            text_color=t.PRIMARY, fg_color=t.WHITE,
+            corner_radius=10, border_width=1, border_color=t.BORDER,
+            width=130, height=34,
+        )
+        self.loading.place_forget()
 
         self.toast = Toast(self)
         self._bind_keys()
@@ -104,10 +116,14 @@ class NegotiationScreen(ctk.CTkFrame):
         secondary_button(
             bar, "Modelos", width=90, height=34, command=self._manage_models
         ).grid(row=0, column=5, padx=(0, 6))
+        secondary_button(
+            bar, "Arquivados", width=100, height=34,
+            command=self._open_archived,
+        ).grid(row=0, column=6, padx=(0, 6))
         primary_button(
             bar, "Adicionar leads", width=140, height=34,
             command=self._open_import,
-        ).grid(row=0, column=6, padx=(0, 12))
+        ).grid(row=0, column=7, padx=(0, 12))
 
         self.auto_move_var = ctk.BooleanVar(
             value=bool(get_pref("auto_move_on_copy", False))
@@ -116,7 +132,7 @@ class NegotiationScreen(ctk.CTkFrame):
             bar, text="Auto-mover ao copiar", variable=self.auto_move_var,
             font=t.font(11), text_color=t.MUTED, progress_color=t.PRIMARY,
             command=self._toggle_auto_move,
-        ).grid(row=0, column=7, sticky="e")
+        ).grid(row=0, column=8, sticky="e")
 
     def _build_filter_bar(self) -> None:
         bar = ctk.CTkFrame(
@@ -217,7 +233,7 @@ class NegotiationScreen(ctk.CTkFrame):
         self._limits = {}
         self._clear_selection()
         self._close_drawer()
-        self.refresh_board()
+        self.refresh_board(preserve_scroll=False)
 
     def _new_funnel(self) -> None:
         FunnelDialog(self, self._create_funnel)
@@ -239,6 +255,10 @@ class NegotiationScreen(ctk.CTkFrame):
 
     def _manage_models(self) -> None:
         ModelsDialog(self, self)
+
+    def _open_archived(self) -> None:
+        if self.funil_id is not None:
+            ArchivedDialog(self, self)
 
     def _open_import(self) -> None:
         if self.funil_id is not None:
@@ -295,26 +315,22 @@ class NegotiationScreen(ctk.CTkFrame):
         self._search_after = None
         self._limits = {}
         self._clear_selection()
-        self.refresh_board()
+        self.refresh_board(preserve_scroll=False)
 
     # --------------------------------------------------------------- board
-    def _fetch_board(self, funil_id: int, filters: dict, limits: dict):
-        stages = self.service.etapas(funil_id)
-        counts = {
-            int(stage["id"]): int(stage.get("total") or 0)
-            for stage in self.service.counts(funil_id, **filters)
-        }
-        cards: dict[int, list[dict]] = {}
-        for stage in stages:
-            stage_id = int(stage["id"])
-            limit = int(limits.get(stage_id, PAGE_SIZE))
-            cards[stage_id] = self.service.repo.list_cards(
-                funil_id, stage_id, limit=limit, **filters
-            )
-        return stages, counts, cards
+    def _fetch_board(self, funil_id: int, filters: dict, limits: dict) -> dict:
+        """Busca etapas, contagens e cards em uma única captura do lock."""
+        return self.service.board_page_limited(
+            funil_id,
+            limits=limits,
+            default_limit=PAGE_SIZE,
+            **filters,
+        )
 
-    def refresh_board(self) -> None:
+    def refresh_board(self, preserve_scroll: bool = True) -> None:
         if self.funil_id is None:
+            self._load_gen += 1
+            self._hide_loading()
             self._render_board([], {}, {})
             return
         funil_id = self.funil_id
@@ -322,19 +338,35 @@ class NegotiationScreen(ctk.CTkFrame):
         limits = dict(self._limits)
         self._load_gen += 1
         generation = self._load_gen
+        self._show_loading()
 
-        def done(payload) -> None:
+        def done(payload: dict) -> None:
             if generation != self._load_gen:
                 return
-            self._render_board(*payload)
+            stages = list(payload.get("etapas") or [])
+            counts = {int(stage["id"]): int(stage.get("total") or 0)
+                      for stage in stages}
+            self._render_board(
+                stages, counts, payload.get("cards") or {},
+                preserve_scroll=preserve_scroll,
+            )
+            self._hide_loading()
 
         def failed(exc: Exception) -> None:
             if generation == self._load_gen:
+                self._hide_loading()
                 self.toast.show(f"Erro ao carregar: {exc}")
 
         self._run_async(
             lambda: self._fetch_board(funil_id, filters, limits), done, failed
         )
+
+    def _show_loading(self) -> None:
+        self.loading.place(relx=0.5, rely=0.5, anchor="center")
+        self.loading.lift()
+
+    def _hide_loading(self) -> None:
+        self.loading.place_forget()
 
     def _run_async(self, fn, done, failed) -> None:
         result: queue.Queue = queue.Queue()
@@ -360,13 +392,20 @@ class NegotiationScreen(ctk.CTkFrame):
 
         self.after(40, poll)
 
-    def _render_board(self, stages, counts, cards) -> None:
+    def _render_board(
+        self, stages, counts, cards, preserve_scroll: bool = True
+    ) -> None:
+        if preserve_scroll:
+            scroll_x, scroll_y = self._snapshot_scroll()
+        else:
+            scroll_x, scroll_y = 0.0, {}
         for child in self.board.winfo_children():
             child.destroy()
         self._render_stages = list(stages)
         self._stage_hashes = {}
         self._cards_by_hash = {}
         self._card_widgets = {}
+        self._column_scrolls = {}
         valid_hashes = {
             str(card.get("hash"))
             for stage_cards in cards.values()
@@ -400,6 +439,51 @@ class NegotiationScreen(ctk.CTkFrame):
                 if hashes:
                     self._focus_only(hashes[0])
                     break
+        if scroll_x or scroll_y:
+            # O layout precisa estar calculado para o `yview_moveto` valer;
+            # fazemos isso de forma síncrona para não depender de um `after`
+            # aninhado (que pode ser cancelado pelo fluxo de polling).
+            try:
+                self.update_idletasks()
+            except Exception:
+                pass
+            self._restore_scroll(scroll_x, scroll_y)
+
+    def _snapshot_scroll(self) -> tuple[float, dict[int, float]]:
+        try:
+            scroll_x = float(self.board._parent_canvas.xview()[0])
+        except Exception:
+            scroll_x = 0.0
+        column_scroll: dict[int, float] = {}
+        for stage_id, scroll in self._column_scrolls.items():
+            try:
+                column_scroll[stage_id] = float(scroll._parent_canvas.yview()[0])
+            except Exception:
+                pass
+        return scroll_x, column_scroll
+
+    def _restore_scroll(
+        self, scroll_x: float, column_scroll: dict[int, float]
+    ) -> None:
+        # Garante que o layout e o `scrollregion` já foram recalculados antes
+        # de reposicionar; sem isso o `yview_moveto` é ignorado no primeiro
+        # frame após a reconstrução do board.
+        try:
+            self.update_idletasks()
+        except Exception:
+            pass
+        try:
+            self.board._parent_canvas.xview_moveto(scroll_x)
+        except Exception:
+            pass
+        for stage_id, value in column_scroll.items():
+            scroll = self._column_scrolls.get(stage_id)
+            if scroll is None:
+                continue
+            try:
+                scroll._parent_canvas.yview_moveto(value)
+            except Exception:
+                pass
 
     def _render_column(
         self, stage: dict, total: int, cards: list[dict],
@@ -445,13 +529,15 @@ class NegotiationScreen(ctk.CTkFrame):
         )
         scroll.pack(fill="both", expand=True, padx=6, pady=(0, 6))
 
+        stage_id = int(stage["id"])
+        self._column_scrolls[stage_id] = scroll
+
         if not cards:
             ctk.CTkLabel(
                 scroll, text="Nenhum lead", font=t.font(11),
                 text_color=t.MUTED,
             ).pack(anchor="w", padx=6, pady=10)
 
-        stage_id = int(stage["id"])
         index = active_index.get(stage_id)
         for card in cards:
             can_prev = index is not None and index > 0
@@ -539,13 +625,18 @@ class NegotiationScreen(ctk.CTkFrame):
         if result.get("moved"):
             self._after_mutation(str(card.get("hash")))
             return
-        refreshed = self.service.get_card(str(card.get("hash")), self.funil_id)
+        lead_hash = str(card.get("hash"))
+        refreshed = self.service.get_card(lead_hash, self.funil_id)
         if refreshed is not None:
-            refreshed["hash"] = str(card.get("hash"))
-            self._cards_by_hash[str(card.get("hash"))] = refreshed
-            widget = self._card_widgets.get(str(card.get("hash")))
+            refreshed["hash"] = lead_hash
+            self._cards_by_hash[lead_hash] = refreshed
+            widget = self._card_widgets.get(lead_hash)
             if widget is not None:
                 widget.update_card(refreshed)
+            if self._drawer is not None and str(
+                self._drawer.card.get("hash") or ""
+            ) == lead_hash:
+                self._drawer.refresh_card(refreshed)
 
     def _copy_text(self, text: str, message: str = "Copiado") -> None:
         try:
@@ -581,6 +672,80 @@ class NegotiationScreen(ctk.CTkFrame):
                     pass
             self._drawer = None
 
+    def _show_card_menu(self, card: dict, x: int, y: int) -> None:
+        """Menu de contexto com ações explícitas, inclusive mover para etapa."""
+        if self.funil_id is None:
+            return
+        # Reaproveita o slot: evita acumular menus de contexto a cada clique.
+        if self._card_menu is not None:
+            try:
+                self._card_menu.destroy()
+            except Exception:
+                pass
+        menu = tk.Menu(self, tearoff=0)
+        self._card_menu = menu
+        menu.add_command(
+            label="Copiar telefone", command=lambda: self._copy_card(card)
+        )
+        menu.add_command(
+            label="Abrir detalhes", command=lambda: self._open_detail(card)
+        )
+        if card.get("tel") or card.get("wpp_numero"):
+            menu.add_command(
+                label="Abrir WhatsApp",
+                command=lambda: self._open_whatsapp(card),
+            )
+        menu.add_separator()
+        move_menu = tk.Menu(menu, tearoff=0)
+        current = card.get("etapa_id")
+        added = 0
+        for stage in self._render_stages:
+            if current is not None and int(stage["id"]) == int(current):
+                continue
+            label = str(stage["nome"])
+            if stage.get("tipo") == "saida":
+                label += "  (saída)"
+            move_menu.add_command(
+                label=label,
+                command=lambda sid=int(stage["id"]): self._detail_move(card, sid),
+            )
+            added += 1
+        if added:
+            menu.add_cascade(label="Mover para…", menu=move_menu)
+        else:
+            move_menu.destroy()
+        menu.add_separator()
+        menu.add_command(
+            label="Desfazer último contato",
+            command=lambda: self._undo_last_contact(card),
+        )
+        try:
+            menu.tk_popup(x, y)
+        finally:
+            try:
+                menu.grab_release()
+            except Exception:
+                pass
+
+    def _undo_last_contact(self, card: dict) -> None:
+        if self.funil_id is None:
+            return
+        result = self.service.undo_copy(str(card.get("hash")), self.funil_id)
+        if result is None:
+            self.toast.show("Nenhum contato para desfazer")
+            return
+        self.toast.show("Último contato desfeito")
+        self._after_mutation(str(card.get("hash")))
+
+    def _restore_archived(self, card: dict) -> bool:
+        if self.funil_id is None:
+            return False
+        count = self.service.restore(self.funil_id, [str(card.get("hash"))])
+        if count:
+            self.toast.show("Lead restaurado")
+            self.refresh_board()
+        return bool(count)
+
     def _move_card(self, card: dict, direction: int) -> None:
         if self.funil_id is None:
             return
@@ -594,7 +759,16 @@ class NegotiationScreen(ctk.CTkFrame):
         self._after_mutation(str(card.get("hash")))
 
     def _after_mutation(self, card_hash: str | None = None) -> None:
-        if self._drawer is not None and card_hash and self.funil_id is not None:
+        drawer_hash = (
+            str(self._drawer.card.get("hash") or "")
+            if self._drawer is not None else ""
+        )
+        if (
+            self._drawer is not None
+            and card_hash
+            and self.funil_id is not None
+            and drawer_hash == card_hash
+        ):
             refreshed = self.service.get_card(card_hash, self.funil_id)
             if refreshed is not None:
                 refreshed["hash"] = card_hash
@@ -613,7 +787,8 @@ class NegotiationScreen(ctk.CTkFrame):
         moved = self.service.bulk_move(
             self.funil_id, list(self._selected), int(etapa["id"])
         )
-        self.toast.show(f"{moved} lead(s) movidos para {etapa['nome']}")
+        moved_count = int(moved.get("moved") or 0) if isinstance(moved, dict) else 0
+        self.toast.show(f"{moved_count} lead(s) movidos para {etapa['nome']}")
         self._clear_selection()
         self.refresh_board()
 
@@ -621,19 +796,17 @@ class NegotiationScreen(ctk.CTkFrame):
         if self.funil_id is None or not self._selected:
             return
         numbers = []
-        moved = False
         for card_hash in list(self._selected):
             result = self.service.copy_phone(card_hash, self.funil_id)
             if result["ok"] and result["digits"]:
                 numbers.append(result["digits"])
-                moved = moved or bool(result.get("moved"))
         if not numbers:
             self.toast.show("Nenhum telefone válido na seleção")
             return
         self._copy_text("\n".join(numbers), f"{len(numbers)} telefone(s) copiados")
         self._clear_selection()
-        if moved:
-            self.refresh_board()
+        # Mesmo sem auto-move, o contato registrado altera a data exibida no card.
+        self.refresh_board()
 
     def _bulk_archive(self) -> None:
         if self.funil_id is None or not self._selected:
@@ -670,7 +843,17 @@ class NegotiationScreen(ctk.CTkFrame):
             return
         self.service.repo.set_followup(str(card.get("hash")), self.funil_id, value)
         self.toast.show("Follow-up atualizado")
-        self.refresh_board()
+        if self._followup_today:
+            self.refresh_board()
+            return
+        lead_hash = str(card.get("hash"))
+        refreshed = self.service.get_card(lead_hash, self.funil_id)
+        if refreshed is not None:
+            refreshed["hash"] = lead_hash
+            self._cards_by_hash[lead_hash] = refreshed
+            widget = self._card_widgets.get(lead_hash)
+            if widget is not None:
+                widget.update_card(refreshed)
 
     def _detail_set_package(self, card: dict, pacote: str | None) -> None:
         if self.funil_id is None:

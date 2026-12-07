@@ -46,6 +46,17 @@ class CrmService:
     def board_page(self, funil_id: int, limits: dict | None = None, **filters) -> dict:
         return self.repo.board_page(funil_id, limits=limits, **filters)
 
+    def board_page_limited(
+        self,
+        funil_id: int,
+        limits: dict | None = None,
+        default_limit: int = 25,
+        **filters,
+    ) -> dict:
+        return self.repo.board_page(
+            funil_id, limits=limits, default_limit=default_limit, **filters
+        )
+
     def counts(self, funil_id: int, **filters) -> list[dict]:
         return self.repo.counts_by_stage(funil_id, **filters)
 
@@ -63,11 +74,32 @@ class CrmService:
 
         move_to = None
         if bool(self._pref_getter("auto_move_on_copy", False)):
-            for stage in self.repo.list_etapas(funil_id, incluir_saida=False):
-                if stage["nome"].casefold() == AUTO_MOVE_STAGE.casefold():
-                    if int(stage["id"]) != int(card["etapa_id"]):
-                        move_to = int(stage["id"])
-                    break
+            stages = self.repo.list_etapas(funil_id, incluir_saida=False)
+            current_index = next(
+                (
+                    index
+                    for index, stage in enumerate(stages)
+                    if int(stage["id"]) == int(card["etapa_id"])
+                ),
+                None,
+            )
+            if current_index is not None:
+                target_index = next(
+                    (
+                        index
+                        for index, stage in enumerate(stages)
+                        if stage["nome"].casefold() == AUTO_MOVE_STAGE.casefold()
+                    ),
+                    None,
+                )
+                # Se a etapa "Contatado" foi renomeada, usa a segunda etapa
+                # ativa como destino padrão.
+                if target_index is None and len(stages) > 1:
+                    target_index = 1
+                # Só avança; nunca move um lead de Proposta/Fechado/saída
+                # de volta para "Contatado".
+                if target_index is not None and current_index < target_index:
+                    move_to = int(stages[target_index]["id"])
 
         result = self.repo.registrar_contato(
             lead_hash,
@@ -121,6 +153,12 @@ class CrmService:
 
     def archive(self, funil_id: int, lead_hashes: list[str]) -> int:
         return self.repo.archive_leads(funil_id, lead_hashes, archived=True)
+
+    def restore(self, funil_id: int, lead_hashes: list[str]) -> int:
+        return self.repo.archive_leads(funil_id, lead_hashes, archived=False)
+
+    def archived(self, funil_id: int, limit: int = 200) -> list[dict]:
+        return self.repo.list_archived(funil_id, limit=limit)
 
     # ---------------------------------------------------------------- importar
     def count_import_candidates(self, funil_id: int, **filters) -> int:
