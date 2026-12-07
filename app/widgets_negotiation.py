@@ -71,8 +71,12 @@ def _followup_label(value: str | None) -> str:
 
 
 def _bind_tree(widget, sequence: str, callback) -> None:
-    """Liga o evento ao widget e a todos os filhos (labels, frames etc.)."""
-    widget.bind(sequence, callback)
+    """Liga o evento ao widget e a todos os filhos sem sobrescrever bindings.
+
+    ``add="+"`` preserva os bindings internos do CustomTkinter (clique, hover
+    etc.). Sem isso, os botões ◀/▶/Detalhes do card deixavam de responder.
+    """
+    widget.bind(sequence, callback, add="+")
     for child in widget.winfo_children():
         _bind_tree(child, sequence, callback)
 
@@ -88,7 +92,7 @@ def _inside(widget, ancestor) -> bool:
 
 # -------------------------------------------------------------------- card
 class LeadCard(ctk.CTkFrame):
-    """Card compacto. Clique copia; Ctrl+clique seleciona; duplo abre detalhes."""
+    """Card compacto. Clique foca; Ctrl+clique seleciona; duplo abre detalhes."""
 
     def __init__(self, parent, card: dict, screen, can_prev: bool, can_next: bool):
         super().__init__(
@@ -102,16 +106,25 @@ class LeadCard(ctk.CTkFrame):
         self.screen = screen
         self._can_prev = bool(can_prev)
         self._can_next = bool(can_next)
-        self._click_after: str | None = None
 
         self.grid_columnconfigure(0, weight=1)
         self._build()
-        _bind_tree(self, "<Button-1>", self._on_click)
-        _bind_tree(self, "<Double-Button-1>", self._on_double)
-        for child in self.winfo_children():
-            _bind_tree(child, "<Enter>", lambda _e: self.configure(border_color=t.PRIMARY))
-            _bind_tree(child, "<Leave>", lambda _e: self._restore_border())
+        self.bind("<Button-1>", self._on_click, add="+")
+        self.bind("<Double-Button-1>", self._on_double, add="+")
+        self.bind("<Button-3>", self._on_right_click, add="+")
+        self._bind_children()
         self._restore_border()
+
+    def _bind_children(self) -> None:
+        for child in self.winfo_children():
+            _bind_tree(child, "<Button-1>", self._on_click)
+            _bind_tree(child, "<Double-Button-1>", self._on_double)
+            _bind_tree(child, "<Button-3>", self._on_right_click)
+            _bind_tree(
+                child, "<Enter>",
+                lambda _e: self.configure(border_color=t.PRIMARY),
+            )
+            _bind_tree(child, "<Leave>", lambda _e: self._restore_border())
 
     # ------------------------------------------------------------- visual
     def _build(self) -> None:
@@ -185,7 +198,8 @@ class LeadCard(ctk.CTkFrame):
 
         nav = ctk.CTkFrame(self, fg_color=t.SURFACE_ALT, corner_radius=9)
         nav.grid(row=4, column=0, sticky="ew", padx=8, pady=(8, 8))
-        nav.grid_columnconfigure((0, 2), weight=1)
+        nav.grid_columnconfigure(0, weight=1)
+        nav.grid_columnconfigure(3, weight=1)
         self.nav = nav
 
         self.prev_btn = ctk.CTkButton(
@@ -198,11 +212,17 @@ class LeadCard(ctk.CTkFrame):
         )
         self.prev_btn.grid(row=0, column=0, sticky="w", padx=2)
         ctk.CTkButton(
+            nav, text="Copiar", width=54, height=24, corner_radius=8,
+            fg_color="transparent", hover_color=t.PRIMARY_LIGHT,
+            text_color=t.PRIMARY, font=t.font(9, "bold"),
+            command=lambda: self.screen._copy_card(self.card),
+        ).grid(row=0, column=1)
+        ctk.CTkButton(
             nav, text="Detalhes", width=64, height=24, corner_radius=8,
             fg_color="transparent", hover_color=t.PRIMARY_LIGHT,
             text_color=t.MUTED, font=t.font(9, "bold"),
             command=lambda: self.screen._open_detail(self.card),
-        ).grid(row=0, column=1)
+        ).grid(row=0, column=2)
         self.next_btn = ctk.CTkButton(
             nav, text="▶", width=34, height=24, corner_radius=8,
             fg_color="transparent", hover_color=t.PRIMARY_LIGHT,
@@ -211,7 +231,7 @@ class LeadCard(ctk.CTkFrame):
             command=lambda: self.screen._move_card(self.card, 1),
             state="normal" if self._can_next else "disabled",
         )
-        self.next_btn.grid(row=0, column=2, sticky="e", padx=2)
+        self.next_btn.grid(row=0, column=3, sticky="e", padx=2)
 
     def _restore_border(self) -> None:
         card_hash = str(self.card.get("hash") or "")
@@ -231,11 +251,7 @@ class LeadCard(ctk.CTkFrame):
         for child in self.winfo_children():
             child.destroy()
         self._build()
-        _bind_tree(self, "<Button-1>", self._on_click)
-        _bind_tree(self, "<Double-Button-1>", self._on_double)
-        for child in self.winfo_children():
-            _bind_tree(child, "<Enter>", lambda _e: self.configure(border_color=t.PRIMARY))
-            _bind_tree(child, "<Leave>", lambda _e: self._restore_border())
+        self._bind_children()
         self._restore_border()
 
     # ------------------------------------------------------------- eventos
@@ -245,26 +261,20 @@ class LeadCard(ctk.CTkFrame):
         self.screen._set_focus(str(self.card.get("hash") or ""))
         ctrl = bool(event.state & 0x0004) or bool(event.state & 0x0008)
         if ctrl:
-            if self._click_after:
-                self.after_cancel(self._click_after)
-                self._click_after = None
             self.screen._toggle_select(self.card)
-            return
-        if self._click_after:
-            self.after_cancel(self._click_after)
-        self._click_after = self.after(230, self._single_click)
-
-    def _single_click(self) -> None:
-        self._click_after = None
-        self.screen._copy_card(self.card)
 
     def _on_double(self, event) -> None:
         if _inside(event.widget, self.nav):
             return
-        if self._click_after:
-            self.after_cancel(self._click_after)
-            self._click_after = None
         self.screen._open_detail(self.card)
+        return "break"
+
+    def _on_right_click(self, event) -> None:
+        if _inside(event.widget, self.nav):
+            return
+        self.screen._set_focus(str(self.card.get("hash") or ""))
+        self.screen._show_card_menu(self.card, event.x_root, event.y_root)
+        return "break"
 
 
 # ------------------------------------------------------------------- toast
@@ -344,13 +354,7 @@ class DetailDrawer(ctk.CTkFrame):
         self._render()
 
     def close(self) -> None:
-        if self._notes_after:
-            try:
-                self.after_cancel(self._notes_after)
-            except Exception:
-                pass
-            self._notes_after = None
-            self._save_notes()
+        self._flush_notes()
         self.screen._drawer = None
         self.destroy()
 
@@ -371,6 +375,7 @@ class DetailDrawer(ctk.CTkFrame):
         return row + 1
 
     def _render(self) -> None:
+        self._flush_notes()
         for child in self.body.winfo_children():
             child.destroy()
         self._timeline_widgets = []
@@ -417,6 +422,14 @@ class DetailDrawer(ctk.CTkFrame):
                 actions, "Abrir WhatsApp", width=140, height=30,
                 command=lambda: self.screen._open_whatsapp(self.card),
             ).pack(side="left", padx=(6, 0))
+            if card.get("ultimo_contato_em"):
+                ctk.CTkButton(
+                    phone_box, text="Desfazer último contato", height=28,
+                    corner_radius=8, fg_color="transparent",
+                    hover_color=t.DANGER_LIGHT, text_color=t.DANGER,
+                    font=t.font(10, "bold"),
+                    command=lambda: self.screen._undo_last_contact(self.card),
+                ).pack(fill="x", padx=10, pady=(0, 7))
             row += 1
 
         # Dados
@@ -663,6 +676,17 @@ class DetailDrawer(ctk.CTkFrame):
                 pass
         self._notes_after = self.after(650, self._save_notes)
 
+    def _flush_notes(self) -> None:
+        """Salva imediatamente notas pendentes antes de reconstruir o painel."""
+        if self._notes_after:
+            try:
+                self.after_cancel(self._notes_after)
+            except Exception:
+                pass
+            self._notes_after = None
+        if getattr(self, "notes", None) is not None:
+            self._save_notes()
+
     def _save_notes(self) -> None:
         self._notes_after = None
         try:
@@ -889,7 +913,7 @@ class ImportDialog(_BaseDialog):
         score = self.score_menu.get()
         return {
             "cidade": None if cidade == "Todas as cidades" else cidade,
-            "min_score": None if score == "Qualquer" else float(score.rstrip("+")),
+            "min_nota": None if score == "Qualquer" else float(score.rstrip("+")),
         }
 
     def _schedule_count(self) -> None:
@@ -1237,3 +1261,66 @@ class ModelsDialog(_BaseDialog):
             self._editing_id = None
         self.screen.toast.show("Modelo excluído")
         self._build()
+
+
+class ArchivedDialog(_BaseDialog):
+    """Lista de leads arquivados com ação de restaurar."""
+
+    def __init__(self, parent, screen):
+        super().__init__(parent, "Leads arquivados", 560, 520)
+        self.screen = screen
+        self._build()
+
+    def _build(self) -> None:
+        for child in self.container.winfo_children():
+            child.destroy()
+        self._title(
+            "Leads arquivados",
+            "Restaure um lead para que ele volte ao board deste funil.",
+        )
+        self.list = ctk.CTkScrollableFrame(
+            self.container, fg_color=t.WHITE, corner_radius=10,
+            border_width=1, border_color=t.BORDER,
+        )
+        self.list.pack(fill="both", expand=True, pady=(0, 10))
+        funil = self.screen.funil_id
+        cards = self.screen.service.archived(funil or 0) if funil else []
+        if not cards:
+            ctk.CTkLabel(
+                self.list, text="Nenhum lead arquivado neste funil.",
+                font=t.font(11), text_color=t.MUTED,
+            ).pack(anchor="w", padx=10, pady=12)
+            return
+        for card in cards:
+            row = ctk.CTkFrame(self.list, fg_color=t.SURFACE_ALT, corner_radius=8)
+            row.pack(fill="x", padx=8, pady=4)
+            info = ctk.CTkFrame(row, fg_color="transparent")
+            info.pack(side="left", fill="x", expand=True, padx=10, pady=7)
+            ctk.CTkLabel(
+                info, text=_truncate(card.get("nome") or "Sem nome", 40),
+                font=t.font(12, "bold"), text_color=t.TEXT, anchor="w",
+            ).pack(fill="x")
+            detalhe = "  •  ".join(
+                parte
+                for parte in (
+                    str(card.get("cidade") or "").strip(),
+                    str(card.get("etapa_nome") or "").strip(),
+                    _date_br(card.get("arquivado_em")),
+                )
+                if parte
+            )
+            if detalhe:
+                ctk.CTkLabel(
+                    info, text=detalhe, font=t.font(10),
+                    text_color=t.MUTED, anchor="w",
+                ).pack(fill="x")
+            ctk.CTkButton(
+                row, text="Restaurar", width=90, height=30, corner_radius=8,
+                fg_color=t.WHITE, hover_color=t.PRIMARY_LIGHT,
+                text_color=t.PRIMARY, font=t.font(10, "bold"),
+                command=lambda c=card: self._restore(c),
+            ).pack(side="right", padx=(0, 10))
+
+    def _restore(self, card: dict) -> None:
+        if self.screen._restore_archived(card):
+            self._build()
